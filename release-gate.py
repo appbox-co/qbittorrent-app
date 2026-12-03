@@ -12,8 +12,13 @@ import tempfile
 import time
 import urllib.parse
 
-IMAGE = "repo.cylo.net/qbittorrent:5.2.4_2.0.15.0-6"
-OLD = "repo.cylo.net/qbittorrent@sha256:757ae20ba44a289f03c760281d0ec36c831f598b75f8b62dea0f4a19dda7935a"
+IMAGE = "repo.cylo.net/qbittorrent:5.2.4_2.0.15.0-7"
+# 5.2.4_2.0.15.0-6, the release this one replaces: the upgrade and rollback baseline.
+OLD = "repo.cylo.net/qbittorrent@sha256:7694de6a270893380b81a682a9bbc7b27744d19326c9370681adc7f4e6bdd865"
+# 5.2.4_2.0.15.0-5, which paused private torrents under a translated WebUI.
+QBTCHECK_OLD = "repo.cylo.net/qbittorrent@sha256:757ae20ba44a289f03c760281d0ec36c831f598b75f8b62dea0f4a19dda7935a"
+# How long the appbox-callback service waits for qui before calling back anyway.
+QUI_CALLBACK_WAIT = 300
 if len(sys.argv) != 2 or sys.argv[1] != IMAGE:
     raise SystemExit("Unexpected image reference")
 # The builder's job id, if given, labels every container and volume.
@@ -84,6 +89,10 @@ def launch(label, image, vol, interface="0"):
          # Appbox bind-mounts an empty directory; do not copy the image's /torrents.
          "--label", f"appbox.release-gate={prefix}", *LABELS,
          "--mount", f"type=volume,source={vol},target=/torrents,volume-nocopy",
+         # As on Appbox (cylo-serverapi containerTmpfs): a restart empties these.
+         "--tmpfs", "/run:rw,exec,mode=1777,size=256m",
+         "--tmpfs", "/tmp:rw,exec,mode=1777,size=8g",
+         "--tmpfs", "/var/tmp:rw,exec,mode=1777,size=8g",
          "-v", stage.name + "/curl:/usr/local/bin/curl:ro", "-v", stage.name + ":/release-gate",
          "-e", "INSTANCE_ID=" + INSTANCE_ID, "-e", "PUID=1000", "-e", "PGID=1000",
          "-e", "LISTENING_PORT=6881", "-e", "TRACKER_PORT=9000", "-e", "WEBUI_PORT=8080",
@@ -171,15 +180,15 @@ def interrupted_first_start(interface):
     """Restart after first-run setup but before the API accepts the callback.
 
     A Cylo restart in that window used to lose the callback for good, leaving
-    the instance stuck as updating."""
+    the instance stuck as updating. In qui mode -6 kept the pending flag in
+    /run, which is tmpfs on Appbox, so a restart before qui was ready lost it
+    (instance 266315)."""
     global callback_count
     down = Path(stage.name, "callback-down")
     down.touch()
     name = launch("interrupted-" + interface, IMAGE, volume("interrupted-" + interface), interface)
-    # qui sends the callback once its proxy is ready; the others after cont-init.
-    configured = "/run/qui-proxy/ready" if interface == "qui" else "/etc/app_configured"
     for _ in range(150):
-        if exists(name, configured):
+        if exists(name, "/etc/app_configured"):
             break
         time.sleep(1)
     else:
@@ -198,15 +207,64 @@ def interrupted_first_start(interface):
         time.sleep(1)
     else:
         raise RuntimeError("Restart before the callback lost it")
-    pending = "/run/qui-proxy/callback-pending" if interface == "qui" else "/etc/appbox_callback_pending"
     for _ in range(15):
-        if not exists(name, pending):
+        if not exists(name, "/etc/appbox_callback_pending"):
             break
         time.sleep(1)
     else:
         raise RuntimeError("Pending callback flag was not cleared")
     stop(name)
     print("PASS: restart before the callback (" + interface + ") still sent it once", flush=True)
+
+def qui_setup_fails_after_update():
+    """Update a qui instance whose qBittorrent login no longer matches.
+
+    On instance 266315 the WebUI credentials had been changed inside
+    qBittorrent. After the update appbox-qui.py could not log in as admin,
+    qBittorrent banned 127.0.0.1, qui set-up failed for days and the update
+    was never confirmed. The callback must still arrive once its wait for qui
+    runs out, and the qui proxy must stay closed."""
+    global callback_count
+    vol = volume("qui-setup-fails")
+    name = start("qui-setup-fails-before", OLD, vol, "v5.2.4", "qui")
+    # 30-config resets the WebUI password on every start, but not the username.
+    api(name, "app/setPreferences", 'json={"web_ui_username":"renamed-admin"}')
+    stop(name)
+    name = launch("qui-setup-fails-after", IMAGE, vol, "qui")
+    callback_count += 1
+    for _ in range(QUI_CALLBACK_WAIT + 120):
+        if callback_lines() == callback_count:
+            break
+        time.sleep(1)
+    else:
+        raise RuntimeError("Update with failing qui set-up was never confirmed")
+    # appbox-qui.py --wait-qbt gives up about 300 s after the services start,
+    # the same time the callback's wait runs out, so either can come first.
+    for _ in range(60):
+        logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True, timeout=30)
+        logs = logs.stdout + logs.stderr
+        if "qui initialization failed" in logs:
+            break
+        time.sleep(1)
+    if "qui initialization failed" not in logs or "qui is configured and ready" in logs:
+        raise RuntimeError("qui set-up did not fail as intended")
+    if "qui is not ready after" not in logs:
+        raise RuntimeError("Callback did not report that it stopped waiting for qui")
+    if exists(name, "/etc/appbox_callback_pending"):
+        raise RuntimeError("Pending callback flag was not cleared")
+    # No open qui setup page: the proxy stays closed until set-up succeeds.
+    # curl exits non-zero on a refused connection, so run() is not used here.
+    code = subprocess.run(["docker", "exec", name, "/usr/bin/curl", "-s", "-o", "/dev/null",
+                           "-w", "%{http_code}", "--max-time", "5", "http://127.0.0.1:8080/"],
+                          capture_output=True, text=True, timeout=30).stdout.strip()
+    if code != "000":
+        raise RuntimeError("qui proxy answered while set-up had failed: HTTP " + code)
+    run(["docker", "restart", "-t", "30", name], timeout=45)
+    time.sleep(20)
+    if callback_lines() != callback_count:
+        raise RuntimeError("Restart repeated the install callback")
+    stop(name)
+    print("PASS: update with failing qui set-up confirmed after the qui wait, proxy closed, not repeated", flush=True)
 
 
 def verify_qui(name, *, rename=False, renamed=False, torrent_hash=None):
@@ -352,10 +410,11 @@ for interface in ("qui", "0", "1"):
     stop(fresh)
     print("PASS: fresh " + interface + ", restart, authentication, UID 1000, callback", flush=True)
 
+run(["docker", "pull", "--platform", "linux/amd64", OLD], timeout=300)
 for interface in ("0", "qui"):
     interrupted_first_start(interface)
+qui_setup_fails_after_update()
 
-run(["docker", "pull", "--platform", "linux/amd64", OLD], timeout=300)
 upgrade_vol = volume("upgrade-data")
 baseline = start("baseline", OLD, upgrade_vol, "v5.2.4")
 api(baseline, "app/setPreferences", 'json={"max_active_downloads":17}')
@@ -377,7 +436,7 @@ else:
 run(["docker", "exec", "--user", "1000:1000", baseline, "touch", "/torrents/completed/release-gate-preserved"])
 if disk_io(baseline) != UNSET:
     raise RuntimeError("Baseline set a disk I/O type")
-# A POSIX choice made on -5, after its one-time clear, must survive the upgrade.
+# A POSIX choice made on -6 must survive the upgrade.
 api(baseline, "app/setPreferences", 'json={"disk_io_type":2}')
 stop(baseline)
 upgrade = start("upgrade", IMAGE, upgrade_vol, "v5.2.4", "qui")
@@ -410,7 +469,7 @@ run(["docker", "exec", rollback, "test", "-f", "/torrents/config/qui/qui.db"])
 if disk_io(rollback) != POSIX:
     raise RuntimeError("Downgrade replaced the chosen POSIX disk I/O type")
 stop(rollback)
-print("PASS: upgrade from 5.2.4_2.0.15.0-5 to qui, torrent/preferences/files and chosen POSIX disk I/O preserved, downgrade preserved state", flush=True)
+print("PASS: upgrade from 5.2.4_2.0.15.0-6 to qui, torrent/preferences/files and chosen POSIX disk I/O preserved, downgrade preserved state", flush=True)
 
 # --- qbtcheck: the no-public-seeding check -----------------------------------
 # Unit tests against the exact script and Python in the image.
@@ -500,7 +559,8 @@ def qbtcheck_log(name, torrent, decision):
     seen = f"{info_hash[-6:]}: {file_name} active: (True) completed: (True)"
     return sum(1 for i, line in enumerate(lines[:-1]) if line == seen and lines[i + 1] == decision)
 
-old_check, old_torrents = qbtcheck_fixture("old", OLD)
+run(["docker", "pull", "--platform", "linux/amd64", QBTCHECK_OLD], timeout=300)
+old_check, old_torrents = qbtcheck_fixture("old", QBTCHECK_OLD)
 new_check, new_torrents = qbtcheck_fixture("new", IMAGE)
 deadline = time.monotonic() + 600
 old_paused = False

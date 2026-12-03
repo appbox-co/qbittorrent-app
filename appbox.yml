@@ -4,8 +4,8 @@ app:
   description: BitTorrent client with a web interface.
 image:
   name: repo.cylo.net/qbittorrent
-  version: 5.2.4_2.0.15.0-6
-  tag: 5.2.4_2.0.15.0-6
+  version: 5.2.4_2.0.15.0-7
+  tag: 5.2.4_2.0.15.0-7
   digest: repo.cylo.net/qbittorrent@sha256:7694de6a270893380b81a682a9bbc7b27744d19326c9370681adc7f4e6bdd865
 container:
   memory: 100
