@@ -4,9 +4,7 @@ import http.cookiejar
 import json
 import os
 from pathlib import Path
-import re
 import sqlite3
-import subprocess
 import sys
 import time
 import urllib.error
@@ -19,8 +17,6 @@ from argon2.exceptions import VerifyMismatchError
 DATA = Path('/torrents/config/qui')
 STATE = DATA / '.appbox-state.json'
 READY = Path('/run/qui-proxy/ready')
-PENDING = Path('/run/qui-proxy/callback-pending')
-CALLBACK_HELPER = '/usr/local/bin/appbox-installed-callback'
 QBT = 'http://127.0.0.1:9080'
 QUI = 'http://127.0.0.1:7476'
 PASSWORD = os.environ['PASSWORD']
@@ -140,20 +136,6 @@ def configure():
     temporary.replace(STATE)
 
 
-def installed_callback():
-    if not PENDING.exists():
-        return
-    # Appbox supplies "<id>" or "<id>?callback_token=<url-encoded token>".
-    instance_id = os.environ.get('INSTANCE_ID', '')
-    if not re.fullmatch(r'[0-9]+(\?callback_token=[A-Za-z0-9._~%-]+)?', instance_id):
-        raise RuntimeError('Invalid Appbox instance ID')
-    # The helper retries network errors, 408, 429 and 5xx and stops on any
-    # other status: a rejected callback (e.g. 401 once the instance is no
-    # longer waiting for one) cannot succeed later, so it is not repeated.
-    subprocess.run([CALLBACK_HELPER], check=False)
-    PENDING.unlink(missing_ok=True)
-
-
 def main():
     wait_for_services()
     configure()
@@ -166,7 +148,8 @@ def main():
             time.sleep(1)
     else:
         raise RuntimeError('Web interface proxy did not become ready')
-    installed_callback()
+    # The appbox-callback service sends the installed callback; it waits for
+    # this proxy, but not for ever.
     print('qui is configured and ready', flush=True)
 
 

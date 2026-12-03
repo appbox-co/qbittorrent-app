@@ -6,8 +6,10 @@
 #     the callback token carried in INSTANCE_ID;
 #   - the appbox-callback s6 service sends a pending callback once and clears
 #     the flag, and 30-config no longer calls the API itself;
-#   - appbox-qui.py hands the qui-mode callback to the helper and clears its
-#     pending flag after a rejection instead of retrying.
+#   - with ENABLE_VUETORRENT=qui the same service sends it: as soon as the qui
+#     proxy answers, or after a bounded wait when qui set-up never finishes;
+#   - no callback flag lives under /run, which Appbox mounts as tmpfs, and
+#     appbox-qui.py no longer sends the callback itself.
 #
 # Usage: tests/test-installed-callback.sh
 set -u
@@ -177,19 +179,28 @@ stop_mock
 
 # --- appbox-callback service and cont-init ------------------------------------
 
-service_case() {
-    local codes=$1 want_requests=$2
-    start_mock "${codes}"
-    local sandbox="${work}/run"
+# Copy the appbox-callback service to ${work}/run with test paths and a
+# pending flag. $1 is the qui readiness URL and $2 the qui wait in seconds.
+# Returns 1 if the service no longer has those settings to replace.
+make_service() {
     sed -e '1s|.*|#!/usr/bin/env bash|' \
         -e "s|/etc/appbox_callback_pending|${work}/callback_pending|g" \
         -e "s|/usr/local/bin/appbox-installed-callback|${helper}|" \
         -e 's|^exec s6-pause$|echo paused|' \
-        "${repo_root}/root/etc/services.d/appbox-callback/run" >"${sandbox}"
-    chmod +x "${sandbox}"
+        -e "s|^qui_ready_url=.*|qui_ready_url=$1|" \
+        -e "s|^qui_wait_seconds=.*|qui_wait_seconds=$2|" \
+        "${repo_root}/root/etc/services.d/appbox-callback/run" >"${work}/run"
+    chmod +x "${work}/run"
     touch "${work}/callback_pending"
+    grep -qx "qui_ready_url=$1" "${work}/run" && grep -qx "qui_wait_seconds=$2" "${work}/run"
+}
+
+service_case() {
+    local codes=$1 want_requests=$2
+    start_mock "${codes}"
+    make_service "http://127.0.0.1:${port}/healthz/readiness" 20
     run_limited 20 env INSTANCE_ID="${token_id}" APPBOX_CALLBACK_BASE="http://127.0.0.1:${port}" \
-        APPBOX_CALLBACK_RETRY_DELAY=1 "${sandbox}" >"${work}/output" 2>&1
+        APPBOX_CALLBACK_RETRY_DELAY=1 "${work}/run" >"${work}/output" 2>&1
     local rc=$? requests
     requests=$(request_count)
     if [[ "${rc}" == 0 && "${requests}" == "${want_requests}" && ! -f "${work}/callback_pending" ]] \
@@ -210,45 +221,82 @@ else
     pass "30-config only marks the callback pending"
 fi
 
-# --- appbox-qui.py ------------------------------------------------------------
+# --- appbox-callback service with ENABLE_VUETORRENT=qui -------------------------
 
-qui_case() {
-    local codes=$1 want_requests=$2
-    start_mock "${codes}"
-    touch "${work}/qui_pending"
-    # Background jobs get /dev/null as stdin, so the driver goes in a file.
-    cat >"${work}/qui_driver.py" <<'PY'
-import importlib.machinery, importlib.util, sys, types
-from pathlib import Path
-# appbox-qui.py imports argon2 at module level; the callback does not use it.
-argon2 = types.ModuleType("argon2")
-argon2.PasswordHasher = lambda **kwargs: None
-exceptions = types.ModuleType("argon2.exceptions")
-exceptions.VerifyMismatchError = Exception
-sys.modules.update({"argon2": argon2, "argon2.exceptions": exceptions})
-loader = importlib.machinery.SourceFileLoader("appbox_qui", sys.argv[1])
-spec = importlib.util.spec_from_loader("appbox_qui", loader)
-qui = importlib.util.module_from_spec(spec)
-loader.exec_module(qui)
-qui.CALLBACK_HELPER = sys.argv[2]
-qui.PENDING = Path(sys.argv[3])
-qui.installed_callback()
-PY
-    run_limited 20 env INSTANCE_ID="${token_id}" PASSWORD=unused \
+# $1: when the qui proxy starts answering (now, later or never); $2: the
+# service's qui wait; $3/$4: the allowed seconds before the service is done;
+# $5: whether it must log that it gave up waiting for qui.
+qui_service_case() {
+    local readiness=$1 wait_seconds=$2 min_seconds=$3 max_seconds=$4 want_gave_up=$5
+    start_mock 200
+    local ready_port=$((port + 1)) ready_server="" ready_url started elapsed rc requests gave_up=no
+    ready_url="http://127.0.0.1:${ready_port}/healthz/readiness"
+    case "${readiness}" in
+        now) ready_url="http://127.0.0.1:${port}/healthz/readiness" ;;
+        later)
+            (
+                sleep 2
+                exec python3 -c "${mock_server}" "${ready_port}" 200 "${work}/ready_requests"
+            ) &
+            ready_server=$!
+            ;;
+        never) ;; # nothing listens on ready_port: qui set-up never finishes
+    esac
+    if ! make_service "${ready_url}" "${wait_seconds}"; then
+        fail "qui service, proxy ready ${readiness}: appbox-callback run has no qui_ready_url/qui_wait_seconds"
+        [[ -z "${ready_server}" ]] || { kill "${ready_server}" 2>/dev/null; wait "${ready_server}" 2>/dev/null; }
+        stop_mock
+        return
+    fi
+    started=${SECONDS}
+    run_limited 30 env ENABLE_VUETORRENT=qui INSTANCE_ID="${token_id}" \
         APPBOX_CALLBACK_BASE="http://127.0.0.1:${port}" APPBOX_CALLBACK_RETRY_DELAY=1 \
-        python3 "${work}/qui_driver.py" "${repo_root}/root/defaults/appbox-qui.py" "${helper}" \
-        "${work}/qui_pending" >"${work}/output" 2>&1
-    local rc=$? requests
+        "${work}/run" >"${work}/output" 2>&1
+    rc=$?
+    elapsed=$((SECONDS - started))
     requests=$(request_count)
-    if [[ "${rc}" == 0 && "${requests}" == "${want_requests}" && ! -f "${work}/qui_pending" && "$(token_logged)" == 0 ]]; then
-        pass "appbox-qui codes=${codes}: requests=${requests}, flag cleared"
+    grep -q 'qui is not ready after' "${work}/output" && gave_up=yes
+    if [[ "${rc}" == 0 && "${requests}" == 1 && ! -f "${work}/callback_pending" ]] \
+        && [[ "${elapsed}" -ge "${min_seconds}" && "${elapsed}" -le "${max_seconds}" ]] \
+        && [[ "${gave_up}" == "${want_gave_up}" ]] \
+        && grep -q '^paused$' "${work}/output" && [[ "$(token_logged)" == 0 ]]; then
+        pass "qui service, proxy ready ${readiness}: callback sent once after ${elapsed}s, flag cleared"
     else
-        fail "appbox-qui codes=${codes}: exit=${rc} requests=${requests}/${want_requests}"
+        fail "qui service, proxy ready ${readiness}: exit=${rc} requests=${requests}/1 elapsed=${elapsed}s (${min_seconds}-${max_seconds}) gave_up=${gave_up}/${want_gave_up}"
+    fi
+    if [[ -n "${ready_server}" ]]; then
+        kill "${ready_server}" 2>/dev/null
+        wait "${ready_server}" 2>/dev/null
     fi
     stop_mock
 }
 
-qui_case 401 1
-qui_case 502,200 2
+qui_service_case now 20 0 3 no
+qui_service_case later 20 2 10 no
+# The failure path seen on instance 266315: qui set-up never finished after an
+# update, and the callback must still be sent once the wait runs out.
+qui_service_case never 3 3 10 yes
+
+if grep -rqs 'callback-pending' "${repo_root}/root"; then
+    fail "a callback flag still lives under /run, which a restart empties"
+else
+    pass "the only callback flag is /etc/appbox_callback_pending"
+fi
+
+# The flag must be set unconditionally, on the line right before the
+# configured marker and at the same depth, not inside a per-mode branch.
+if awk '/^ *touch \/etc\/app_configured$/ { print prev; exit } { prev = $0 }' \
+    "${repo_root}/root/etc/cont-init.d/30-config" | grep -qx '  touch /etc/appbox_callback_pending' \
+    && grep -q '^  touch /etc/app_configured$' "${repo_root}/root/etc/cont-init.d/30-config"; then
+    pass "30-config marks the callback pending in every mode"
+else
+    fail "30-config does not mark /etc/appbox_callback_pending in every mode before /etc/app_configured"
+fi
+
+if grep -qE 'appbox-installed-callback|apps/installed' "${repo_root}/root/defaults/appbox-qui.py"; then
+    fail "appbox-qui.py still sends the installed callback"
+else
+    pass "appbox-qui.py leaves the callback to the appbox-callback service"
+fi
 
 exit "${failures}"

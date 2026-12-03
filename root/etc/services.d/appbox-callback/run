@@ -2,9 +2,29 @@
 # shellcheck shell=bash
 # Send the pending Appbox installed callback once, then stay idle so s6 does
 # not restart this service. A rejected callback is logged and not repeated.
-# (With ENABLE_VUETORRENT=qui, appbox-qui.py sends it once qui is ready.)
+#
+# With ENABLE_VUETORRENT=qui, give appbox-qui.py up to qui_wait_seconds to set
+# qui up and open the web interface proxy, then send the callback whether or
+# not it has. qui set-up logs in to qBittorrent as admin and can fail for
+# reasons the install or update did not cause, such as WebUI credentials
+# changed from inside qBittorrent, and an update the platform never hears
+# about stays "updating" for good. The proxy opens only after set-up
+# succeeds, so a failed set-up never serves an open qui setup page.
+
+qui_ready_url=http://127.0.0.1:8080/healthz/readiness
+qui_wait_seconds=300
 
 if [[ -f /etc/appbox_callback_pending ]]; then
+  if [[ "${ENABLE_VUETORRENT:-0}" == "qui" ]]; then
+    deadline=$((SECONDS + qui_wait_seconds))
+    until curl -fsS -o /dev/null --max-time 5 "${qui_ready_url}" 2>/dev/null; do
+      if [[ "${SECONDS}" -ge "${deadline}" ]]; then
+        echo "[appbox-callback] qui is not ready after ${qui_wait_seconds}s; sending the installed callback anyway"
+        break
+      fi
+      sleep 2
+    done
+  fi
   /usr/local/bin/appbox-installed-callback
   rm -f /etc/appbox_callback_pending
 fi

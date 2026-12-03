@@ -214,15 +214,11 @@ if [[ ! -f /etc/app_configured ]]; then
   fi
 
   # Mark the callback pending before /etc/app_configured, so a container that
-  # stops between the two still sends it on its next start.
-  if [[ "${ENABLE_VUETORRENT:-0}" == "qui" ]]; then
-    mkdir -p /run/qui-proxy
-    touch /run/qui-proxy/callback-pending
-  else
-    # The appbox-callback service sends it after cont-init, so a slow or
-    # rejected callback cannot keep qBittorrent from starting.
-    touch /etc/appbox_callback_pending
-  fi
+  # stops between the two still sends it on its next start. The flag lives in
+  # /etc because Appbox mounts /run as tmpfs, which a restart empties. The
+  # appbox-callback service sends it in every mode, so a slow or rejected
+  # callback cannot keep qBittorrent from starting.
+  touch /etc/appbox_callback_pending
   touch /etc/app_configured
 fi
 
