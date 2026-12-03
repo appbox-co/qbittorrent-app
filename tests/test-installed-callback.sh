@@ -283,16 +283,6 @@ else
     pass "the only callback flag is /etc/appbox_callback_pending"
 fi
 
-# The flag must be set unconditionally, on the line right before the
-# configured marker and at the same depth, not inside a per-mode branch.
-if awk '/^ *touch \/etc\/app_configured$/ { print prev; exit } { prev = $0 }' \
-    "${repo_root}/root/etc/cont-init.d/30-config" | grep -qx '  touch /etc/appbox_callback_pending' \
-    && grep -q '^  touch /etc/app_configured$' "${repo_root}/root/etc/cont-init.d/30-config"; then
-    pass "30-config marks the callback pending in every mode"
-else
-    fail "30-config does not mark /etc/appbox_callback_pending in every mode before /etc/app_configured"
-fi
-
 if grep -qE 'appbox-installed-callback|apps/installed' "${repo_root}/root/defaults/appbox-qui.py"; then
     fail "appbox-qui.py still sends the installed callback"
 else

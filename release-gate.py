@@ -238,8 +238,14 @@ def qui_setup_fails_after_update():
         time.sleep(1)
     else:
         raise RuntimeError("Update with failing qui set-up was never confirmed")
-    logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True, timeout=30)
-    logs = logs.stdout + logs.stderr
+    # appbox-qui.py --wait-qbt gives up about 300 s after the services start,
+    # the same time the callback's wait runs out, so either can come first.
+    for _ in range(60):
+        logs = subprocess.run(["docker", "logs", name], capture_output=True, text=True, timeout=30)
+        logs = logs.stdout + logs.stderr
+        if "qui initialization failed" in logs:
+            break
+        time.sleep(1)
     if "qui initialization failed" not in logs or "qui is configured and ready" in logs:
         raise RuntimeError("qui set-up did not fail as intended")
     if "qui is not ready after" not in logs:
